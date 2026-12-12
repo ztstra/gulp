@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -u
+
+mode=${GULP_MODE:-tab}
+case ${1:-} in
+    -w) mode=ws; shift ;;
+    -t) mode=tab; shift ;;
+    ''|-h|--help) echo "usage: gulp [-t|-w] cmd [args...]"; exit 0 ;;
+esac
+
+[[ -n ${NIRI_SOCKET:-} ]] && command -v jq >/dev/null || exec "$@"
+
+nm() { niri msg "$@" 2>/dev/null; }
+act() { niri msg action "$@" >/dev/null 2>&1; }
+log() { [[ -n ${GULP_DEBUG:-} ]] && echo "gulp: $*" >&2; }
+
+under() {
+    local p=$1
+    while [[ -n $p && $p -gt 1 ]]; do
+        [[ $p == "$2" ]] && return 0
+        p=$(awk '{print $4}' /proc/$p/stat 2>/dev/null) || return 1
+    done
+    return 1
+}
+
+read -r term_id term_pid term_ws term_col < <(nm --json focused-window |
+    jq -r '[.id, .pid, .workspace_id, .layout.pos_in_scrolling_layout[0]] | map(if . == null then "" else tostring end) | @tsv')
+
+log "focused window ${term_id:-none} pid ${term_pid:-none} col ${term_col:-none}"
+if [[ -z ${term_id:-} || -z ${term_pid:-} ]] || ! under $$ "$term_pid"; then
+    log "focused window is not this terminal, running without gulp"
+    exec "$@"
+fi
+
+before=$(nm --json windows | jq -c '[.[].id]')
+
+"$@" <&0 &
+child=$!
+trap 'kill -TERM $child 2>/dev/null' INT TERM HUP
+
+app_id=
+end=$(( $(date +%s) + ${GULP_TIMEOUT:-10} ))
+xw=$(pgrep -x xwayland-satell | tr '\n' ' ')
+while kill -0 $child 2>/dev/null; do
+    while read -r id pid; do
+        log "new window $id pid $pid"
+        if under "$pid" $child || [[ " $xw" == *" $pid "* ]] || (( $(date +%s) < end )); then
+            app_id=$id
+            break
+        fi
+    done < <(nm --json windows | jq -r --argjson b "$before" \
+        '.[] | select(.id as $i | $b | index($i) | not) | "\(.id) \(.pid // 0)"')
+    [[ -n $app_id ]] && break
+    sleep 0.1
+done
+
+log "app window ${app_id:-none}"
+restore=
+if [[ -n $app_id && $mode == tab ]]; then
+    read -r app_ws app_col floating < <(nm --json windows | jq -r --argjson id "$app_id" \
+        '.[] | select(.id == $id) | [.workspace_id, .layout.pos_in_scrolling_layout[0], .is_floating] | map(if . == null then "" else tostring end) | @tsv')
+    log "app ws $app_ws col $app_col floating $floating, terminal ws $term_ws col $term_col"
+    if [[ $floating == false && $app_ws == "$term_ws" && -n $term_col && $app_col == $((term_col + 1)) ]]; then
+        act consume-or-expel-window-left --id "$app_id"
+        act focus-window --id "$app_id"
+        act set-column-display tabbed
+        restore=tab
+    fi
+elif [[ -n $app_id && $mode == ws ]]; then
+    last=$(nm --json workspaces | jq -r --argjson w "$term_ws" \
+        '(.[] | select(.id == $w) | .output) as $o | [.[] | select(.output == $o) | .idx] | max')
+    act move-window-to-workspace --window-id "$term_id" --focus false "$last"
+    restore=ws
+fi
+
+wait $child; status=$?
+while kill -0 $child 2>/dev/null; do
+    wait $child; status=$?
+done
+
+case $restore in
+    tab)
+        if nm --json windows | jq -e --argjson id "$term_id" 'any(.id == $id)' >/dev/null; then
+            act focus-window --id "$term_id"
+            act set-column-display normal
+        fi
+        ;;
+    ws)
+        idx=$(nm --json workspaces | jq -r --argjson w "$term_ws" '.[] | select(.id == $w) | .idx')
+        [[ -z $idx ]] && idx=$(nm --json workspaces | jq -r '.[] | select(.is_focused) | .idx')
+        act move-window-to-workspace --window-id "$term_id" --focus false "$idx"
+        act focus-window --id "$term_id"
+        ;;
+esac
+
+exit $status
